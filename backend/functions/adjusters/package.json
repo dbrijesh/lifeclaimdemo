@@ -1,0 +1,7 @@
+{
+  "name": "adjusters-functions",
+  "version": "1.0.0",
+  "description": "Adjuster operations Lambda functions",
+  "main": "assignClaim.js",
+  "dependencies": {}
+}

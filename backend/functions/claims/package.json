@@ -1,0 +1,7 @@
+{
+  "name": "claims-functions",
+  "version": "1.0.0",
+  "description": "Claims processing Lambda functions",
+  "main": "getClaims.js",
+  "dependencies": {}
+}

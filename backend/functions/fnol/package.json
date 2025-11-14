@@ -1,0 +1,10 @@
+{
+  "name": "fnol-functions",
+  "version": "1.0.0",
+  "description": "First Notice of Loss (FNOL) Lambda functions",
+  "main": "submit.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "dependencies": {}
+}

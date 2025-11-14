@@ -1,0 +1,7 @@
+{
+  "name": "notifications-functions",
+  "version": "1.0.0",
+  "description": "Notification Lambda functions",
+  "main": "processEvent.js",
+  "dependencies": {}
+}

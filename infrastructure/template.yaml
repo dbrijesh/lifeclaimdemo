@@ -1,0 +1,446 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless Life Insurance Claims Processing Application
+
+Globals:
+  Function:
+    Runtime: nodejs18.x
+    Timeout: 30
+    MemorySize: 512
+    Environment:
+      Variables:
+        CLAIMS_TABLE: !Ref ClaimsTable
+        CLAIMANTS_TABLE: !Ref ClaimantsTable
+        ADJUSTERS_TABLE: !Ref AdjustersTable
+        DOCUMENTS_BUCKET: !Ref DocumentsBucket
+        NOTIFICATIONS_TOPIC: !Ref NotificationsTopic
+        EVENT_BUS_NAME: !Ref ClaimsEventBus
+    Layers:
+      - !Ref CommonLayer
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+Resources:
+  # DynamoDB Tables
+  ClaimsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Environment}-Claims
+      BillingMode: PAY_PER_REQUEST
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      AttributeDefinitions:
+        - AttributeName: claimId
+          AttributeType: S
+        - AttributeName: claimantId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: submittedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: claimId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: ClaimantIndex
+          KeySchema:
+            - AttributeName: claimantId
+              KeyType: HASH
+            - AttributeName: submittedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: StatusIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: submittedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  ClaimantsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Environment}-Claimants
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: claimantId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: claimantId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  AdjustersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Environment}-Adjusters
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: adjusterId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: adjusterId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # S3 Bucket for Documents
+  DocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${Environment}-insurance-claims-documents-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - GET
+              - PUT
+              - POST
+            AllowedOrigins:
+              - '*'
+            MaxAge: 3000
+
+  # SNS Topic for Notifications
+  NotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${Environment}-ClaimsNotifications
+      DisplayName: Claims Processing Notifications
+
+  # EventBridge Event Bus
+  ClaimsEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub ${Environment}-ClaimsEventBus
+
+  # Cognito User Pool
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${Environment}-InsuranceClaims
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: false
+        - Name: name
+          Required: true
+          Mutable: true
+        - Name: custom:role
+          AttributeDataType: String
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub ${Environment}-WebClient
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  ClaimantsUserPoolGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Claimants
+      UserPoolId: !Ref UserPool
+      Description: Group for insurance claimants
+
+  AdjustersUserPoolGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Adjusters
+      UserPoolId: !Ref UserPool
+      Description: Group for insurance adjusters
+
+  # Lambda Layer
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub ${Environment}-CommonLayer
+      Description: Common utilities and dependencies
+      ContentUri: ../backend/layers/common/
+      CompatibleRuntimes:
+        - nodejs18.x
+
+  # API Gateway
+  ClaimsApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub ${Environment}-ClaimsAPI
+      StageName: !Ref Environment
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,Access-Control-Allow-Origin'"
+        AllowOrigin: "'*'"
+        AllowCredentials: false
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt UserPool.Arn
+        AddDefaultAuthorizerToCorsPreflight: false
+
+  # FNOL Functions
+  SubmitFNOLFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-SubmitFNOL
+      CodeUri: ../backend/functions/fnol/
+      Handler: submit.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimantsTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref ClaimsEventBus
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ClaimsApi
+            Path: /fnol
+            Method: POST
+
+  # Claims Functions
+  GetClaimsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-GetClaims
+      CodeUri: ../backend/functions/claims/
+      Handler: getClaims.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ClaimsTable
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ClaimsApi
+            Path: /claims
+            Method: GET
+
+  GetClaimByIdFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-GetClaimById
+      CodeUri: ../backend/functions/claims/
+      Handler: getClaimById.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ClaimsTable
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ClaimsApi
+            Path: /claims/{claimId}
+            Method: GET
+
+  UpdateClaimStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-UpdateClaimStatus
+      CodeUri: ../backend/functions/claims/
+      Handler: updateStatus.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimsTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref ClaimsEventBus
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ClaimsApi
+            Path: /claims/{claimId}/status
+            Method: PUT
+
+  UploadDocumentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-UploadDocument
+      CodeUri: ../backend/functions/claims/
+      Handler: uploadDocument.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimsTable
+        - S3CrudPolicy:
+            BucketName: !Ref DocumentsBucket
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ClaimsApi
+            Path: /claims/{claimId}/documents
+            Method: POST
+
+  # Adjuster Functions
+  AssignClaimFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-AssignClaim
+      CodeUri: ../backend/functions/adjusters/
+      Handler: assignClaim.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref AdjustersTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref ClaimsEventBus
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ClaimsApi
+            Path: /adjusters/assign
+            Method: POST
+
+  ReviewClaimFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-ReviewClaim
+      CodeUri: ../backend/functions/adjusters/
+      Handler: reviewClaim.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimsTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref ClaimsEventBus
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ClaimsApi
+            Path: /adjusters/review
+            Method: POST
+
+  ProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-ProcessPayment
+      CodeUri: ../backend/functions/adjusters/
+      Handler: processPayment.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ClaimsTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref ClaimsEventBus
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ClaimsApi
+            Path: /adjusters/payment
+            Method: POST
+
+  # Notification Functions
+  ProcessClaimEventFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-ProcessClaimEvent
+      CodeUri: ../backend/functions/notifications/
+      Handler: processEvent.handler
+      Policies:
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt NotificationsTopic.TopicName
+        - DynamoDBReadPolicy:
+            TableName: !Ref ClaimsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref ClaimantsTable
+      Events:
+        ClaimSubmitted:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref ClaimsEventBus
+            Pattern:
+              source:
+                - insurance.claims
+              detail-type:
+                - ClaimSubmitted
+                - ClaimStatusChanged
+                - ClaimAssigned
+                - ClaimReviewed
+                - PaymentProcessed
+
+  ClaimStreamProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-ClaimStreamProcessor
+      CodeUri: ../backend/functions/notifications/
+      Handler: streamProcessor.handler
+      Policies:
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref ClaimsEventBus
+      Events:
+        Stream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt ClaimsTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 10
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub https://${ClaimsApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref UserPool
+
+  UserPoolClientId:
+    Description: Cognito User Pool Client ID
+    Value: !Ref UserPoolClient
+
+  DocumentsBucketName:
+    Description: S3 bucket for documents
+    Value: !Ref DocumentsBucket
+
+  ClaimsTableName:
+    Description: DynamoDB Claims table name
+    Value: !Ref ClaimsTable
